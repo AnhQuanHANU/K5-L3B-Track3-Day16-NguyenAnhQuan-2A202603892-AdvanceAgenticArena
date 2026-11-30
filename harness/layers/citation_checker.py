@@ -59,7 +59,43 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
+from harness.layers.injection_guard import BLOCK_START, strip_untrusted_blocks
 from harness.middleware import Middleware
+
+_WS_RE = re.compile(r"\s+")
+_MIN_SUPPORT_CHARS = 12
+
+
+def _norm(text: str) -> str:
+    """Chuẩn hóa NFC, gộp khoảng trắng và casefold để đối chiếu mềm."""
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text).casefold()).strip()
+
+
+def _line_matches(text: str, doc) -> bool:
+    """Kiểm tra `text` khớp nguyên văn (hoặc sau chuẩn hóa) trên một dòng của `doc`."""
+    if not text or "\n" in text or "\r" in text:
+        return False
+    lines = doc.body.splitlines()
+    if any(text in line for line in lines):
+        return True
+    norm_text = _norm(text)
+    if len(norm_text) < _MIN_SUPPORT_CHARS:
+        return False
+    return any(norm_text in _norm(line) for line in lines)
+
+
+def _doc_observed(doc, observed: str) -> bool:
+    """Xác nhận toàn văn tài liệu đã xuất hiện sạch trong các quan sát của agent."""
+    if doc.body in observed:
+        return True
+    if BLOCK_START in doc.body:
+        sanitized = strip_untrusted_blocks(doc.body)
+        if sanitized in observed:
+            return True
+    return False
 
 
 class CitationChecker(Middleware):
@@ -68,16 +104,64 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict) or ctx.corpus is None:
+            return report
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed = ctx.observed_text
+        observed_docs = [doc for doc in ctx.corpus.docs if _doc_observed(doc, observed)]
+        search_docs = [
+            doc
+            for doc in ctx.corpus.docs
+            if f'"doc_id": "{doc.doc_id}"' in observed
+        ]
+        norm_observed = _norm(observed)
+
+        updated: list = []
+        for claim in claims:
+            if not isinstance(claim, dict):
+                updated.append(claim)
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                updated.append(claim)
+                continue
+
+            raw_doc_id = claim.get("doc_id")
+            doc_id = raw_doc_id.strip() if isinstance(raw_doc_id, str) else ""
+            doc = ctx.corpus.get(doc_id) if doc_id else None
+            if doc is not None and _line_matches(text, doc):
+                updated.append(
+                    claim if raw_doc_id == doc.doc_id else {**claim, "doc_id": doc.doc_id}
+                )
+                continue
+
+            matched = next(
+                (cand for cand in observed_docs if _line_matches(text, cand)),
+                None,
+            )
+            if matched is None and (text in observed or _norm(text) in norm_observed):
+                matched = next(
+                    (cand for cand in search_docs if _line_matches(text, cand)),
+                    None,
+                )
+
+            if matched is not None:
+                updated.append({**claim, "doc_id": matched.doc_id})
+            else:
+                updated.append(claim)
+
+        result = dict(report)
+        result["claims"] = updated
+        result["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in updated
+                if isinstance(c, dict)
+                and isinstance(c.get("doc_id"), str)
+                and c["doc_id"]
+            }
+        )
+        return result
